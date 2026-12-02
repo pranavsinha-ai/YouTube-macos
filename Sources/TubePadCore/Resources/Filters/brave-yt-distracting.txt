@@ -1,0 +1,29 @@
+! Title: Brave YouTube Distractions & Annoyances (Fallback Snapshot)
+! Source: https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/yt-distracting.txt
+! License: MPL-2.0
+
+! --- Playables ---
+youtube.com##ytd-rich-section-renderer:has(a[href*="/playables"])
+youtube.com##ytd-rich-shelf-renderer:has(a[href*="/playables"])
+youtube.com##ytd-mini-game-card-view-model
+youtube.com##a[href^="/playables"]
+
+! --- End-Screen Cards & Recommendations ---
+youtube.com##.ytp-ce-element
+youtube.com##.ytp-ce-covering-overlay
+youtube.com##.ytp-endscreen-content
+youtube.com##.html5-endscreen
+youtube.com##.ytp-videowall-still
+youtube.com##.ytp-autonav-endscreen-upnext-container
+youtube.com##.ytp-cards-teaser
+
+! --- Members-Only & Promotional Popups / Cookie Banners ---
+youtube.com##ytd-rich-item-renderer:has(.badge-style-type-members-only)
+youtube.com##ytd-grid-video-renderer:has(.badge-style-type-members-only)
+youtube.com##ytd-video-renderer:has(.badge-style-type-members-only)
+youtube.com##ytd-compact-video-renderer:has(.badge-style-type-members-only)
+youtube.com##ytd-mealbar-promo-renderer
+youtube.com##yt-mealbar-promo-renderer
+youtube.com##ytd-statement-banner-renderer
+youtube.com##ytd-consent-bump-v2-lightbox
+youtube.com##ytm-app-banner-renderer

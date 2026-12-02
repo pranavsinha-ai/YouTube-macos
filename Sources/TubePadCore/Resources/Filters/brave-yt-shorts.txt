@@ -1,0 +1,17 @@
+! Title: Brave YouTube Anti-Shorts Filter List (Fallback Snapshot)
+! Source: https://raw.githubusercontent.com/brave/adblock-lists/master/brave-lists/yt-shorts.txt
+! License: MPL-2.0
+
+youtube.com##ytd-rich-shelf-renderer[is-shorts]
+youtube.com##ytd-reel-shelf-renderer
+youtube.com##ytm-reel-shelf-renderer
+youtube.com##ytd-rich-section-renderer:has(ytd-rich-shelf-renderer[is-shorts])
+youtube.com##grid-shelf-view-model:has(a[href*="/shorts/"])
+youtube.com##ytd-video-renderer:has(a[href^="/shorts/"])
+youtube.com##ytd-grid-video-renderer:has(a[href^="/shorts/"])
+youtube.com##ytd-rich-item-renderer:has(a[href^="/shorts/"])
+youtube.com##ytd-guide-entry-renderer:has(a[title="Shorts"])
+youtube.com##ytd-mini-guide-entry-renderer[aria-label="Shorts"]
+youtube.com##ytm-pivot-bar-item-renderer:has(.pivot-shorts)
+youtube.com##yt-chip-cloud-chip-renderer:has([title="Shorts"])
+youtube.com##yt-tab-shape[tab-title="Shorts"]

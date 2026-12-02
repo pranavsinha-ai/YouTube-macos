@@ -1,0 +1,54 @@
+! Title: Brave YouTube Core Adblock & Privacy Filters (Fallback Snapshot)
+! Source: https://github.com/brave/adblock-lists
+! License: MPL-2.0
+
+! --- Network Ad & Telemetry Blocking ---
+||doubleclick.net^
+||googlesyndication.com^
+||googleadservices.com^
+||adservice.google.com^
+||adservice.google.co.*^
+||pagead2.googlesyndication.com^
+||tpc.googlesyndication.com^
+||s0.2mdn.net^
+||youtube.com/api/stats/ads$xmlhttprequest
+||youtube.com/api/stats/atr$xmlhttprequest
+||youtube.com/pagead/$third-party
+||youtube.com/pagead/
+||youtube.com/ptracking
+||youtube.com/get_midroll_info
+||youtube.com/youtubei/v1/player/ad_break
+||googlevideo.com/videoplayback*&oad=
+||googlevideo.com/initplayback*&oad=
+||googlevideo.com/videoplayback*&ctier=L&
+||youtube.com/pcs/activeview
+||jnn-pa.googleapis.com^$third-party
+
+! --- YouTube Scriptlets (Brave / uBlock Syntax) ---
+youtube.com##+js(json-prune, adPlacements playerAds adSlots adBreakHeartbeatParams)
+youtube.com##+js(json-prune, auxiliaryUi.messageRenderers.upsellDialogRenderer)
+youtube.com##+js(set-constant, ytInitialPlayerResponse.adPlacements, undefined)
+youtube.com##+js(set-constant, ytInitialPlayerResponse.playerAds, undefined)
+youtube.com##+js(set-constant, ytInitialPlayerResponse.adSlots, undefined)
+youtube.com##+js(brave-yt-sabr-fix)
+
+! --- YouTube Cosmetic Ad Hiding ---
+youtube.com###masthead-ad
+youtube.com###player-ads
+youtube.com##ytd-ad-slot-renderer
+youtube.com##ytd-in-feed-ad-layout-renderer
+youtube.com##ytd-banner-promo-renderer
+youtube.com##ytd-promoted-sparkles-web-renderer
+youtube.com##ytd-promoted-sparkles-text-search-renderer
+youtube.com##ytd-display-ad-renderer
+youtube.com##ytd-companion-slot-renderer
+youtube.com##ytd-action-companion-ad-renderer
+youtube.com##ytd-rich-item-renderer:has(> #content > ytd-ad-slot-renderer)
+youtube.com##ytm-promoted-sparkles-web-renderer
+youtube.com##ytm-companion-ad-renderer
+youtube.com##.video-ads
+youtube.com##.ytp-ad-module
+youtube.com##.ytp-ad-overlay-container
+youtube.com##.ytp-ad-player-overlay
+youtube.com##.ytp-ad-progress-list
+youtube.com##.ytp-ad-text
