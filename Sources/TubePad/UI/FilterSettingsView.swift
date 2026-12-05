@@ -15,8 +15,9 @@ struct FilterSettingsView: View {
             }
             .padding(24)
             .frame(maxWidth: 860, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Color(red: 18 / 255, green: 18 / 255, blue: 20 / 255))
     }
 
     private var headerCard: some View {
@@ -57,13 +58,15 @@ struct FilterSettingsView: View {
 
             Divider()
 
-            HStack(spacing: 24) {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 110), alignment: .leading)],
+                spacing: 14
+            ) {
                 StatPill(label: "Network Rules", value: "\(filterManager.stats.networkRuleCount)")
                 StatPill(label: "Cosmetic Selectors", value: "\(filterManager.stats.cosmeticSelectorCount)")
                 StatPill(label: "Scriptlets", value: "\(filterManager.stats.scriptletCount)")
                 StatPill(label: "WebKit Shards", value: "\(filterManager.stats.compiledShardCount)")
-                Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text("Last Updated")
                         .font(.caption2)
                         .foregroundStyle(.secondary)

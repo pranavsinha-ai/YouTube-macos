@@ -1,8 +1,15 @@
-import AppKit
 import Foundation
 import MediaPlayer
+import SwiftUI
 import TubePadCore
 import WebKit
+
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import AVFoundation
+import UIKit
+#endif
 
 /// Manages the shared `browseWebView` and `playerWebView` instances with iPadOS Safari User-Agent,
 /// shared session cookies, Brave content rule lists, Shorts redirects, and PiP/Mini-Player controls.
@@ -10,15 +17,22 @@ import WebKit
 final class WebSessionManager: NSObject, ObservableObject {
     let browseWebView: WKWebView
     let playerWebView: WKWebView
+    #if os(macOS)
     let pipController = PiPPanelController()
     weak var mainWindow: NSWindow?
+    private var popupWindow: NSWindow?
+    private var windowObservers: [NSObjectProtocol] = []
+    private var autoEnteredPiPOnMinimize: Bool = false
+    #elseif os(iOS)
+    private var appLifecycleObservers: [NSObjectProtocol] = []
+    private var autoEnteredSystemPiPOnMinimize: Bool = false
+    private var isIOSBackgroundTransitionActive: Bool = false
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    #endif
 
     private weak var appState: AppState?
     private weak var filterManager: FilterListManager?
     private var lastLoadedPlayerURL: String?
-    private var popupWindow: NSWindow?
-    private var windowObservers: [NSObjectProtocol] = []
-    private var autoEnteredPiPOnMinimize: Bool = false
     private var videoHistory: [URL] = []
     private var videoHistoryIndex: Int = -1
     private var remoteCommandsConfigured: Bool = false
@@ -27,6 +41,10 @@ final class WebSessionManager: NSObject, ObservableObject {
     init(appState: AppState) {
         self.appState = appState
         self.filterManager = appState.filterManager
+
+        #if os(iOS)
+        Self.configureAudioSession()
+        #endif
 
         let sharedStore = WKWebsiteDataStore.default()
 
@@ -43,7 +61,23 @@ final class WebSessionManager: NSObject, ObservableObject {
 
         filterManager?.registerWebViews(browse: browseWebView, player: playerWebView)
         configureRemoteCommandCenter()
+        #if os(iOS)
+        attachIOSLifecycleObservers()
+        startWatchWellnessTimer()
+        #endif
     }
+
+    #if os(iOS)
+    static func configureAudioSession() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .moviePlayback, options: [])
+            try session.setActive(true)
+        } catch {
+            // Keep playback functional even if simulator or transient interruption rejects activation
+        }
+    }
+    #endif
 
     func loadInitialHome() {
         loadBrowseURL(URL(string: "https://www.youtube.com/")!)
@@ -87,6 +121,7 @@ final class WebSessionManager: NSObject, ObservableObject {
             blockShorts: filterManager?.preferences.blockShorts ?? true
         ) ?? cleaned
 
+        #if os(macOS)
         appState?.hasActiveVideo = true
         appState?.isViewingPlayer = true
         if appState?.selectedTab == .filterSettings {
@@ -99,6 +134,42 @@ final class WebSessionManager: NSObject, ObservableObject {
             playerWebView.load(URLRequest(url: finalURL))
         }
         syncNavigationAvailability()
+        #elseif os(iOS)
+        let shouldLoadNewURL = (lastLoadedPlayerURL != finalURL.absoluteString)
+        if shouldLoadNewURL {
+            lastLoadedPlayerURL = finalURL.absoluteString
+            if appState?.isIncognito != true {
+                recordVideoInHistory(finalURL)
+            }
+        }
+
+        // Transition UI to full-bleed player first, then trigger load after SwiftUI lays out the visible full-screen frame
+        // so WebKit attaches hardware video layers cleanly on the very first video.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.appState?.isPlayerControlsVisible = false
+            self.appState?.hasActiveVideo = true
+            self.appState?.isViewingPlayer = true
+            if self.appState?.selectedTab == .filterSettings {
+                self.appState?.selectedTab = .home
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.playerWebView.setNeedsLayout()
+                self.playerWebView.layoutIfNeeded()
+                if shouldLoadNewURL {
+                    self.appState?.isPlayerReady = false
+                    self.playerWebView.load(URLRequest(url: finalURL))
+                } else {
+                    self.playerWebView.evaluateJavaScript(
+                        "window.__tubepadSetControlsVisible && window.__tubepadSetControlsVisible(false); window.dispatchEvent(new Event('resize'));",
+                        completionHandler: nil
+                    )
+                }
+                self.syncNavigationAvailability()
+            }
+        }
+        #endif
     }
 
     func openGoogleSignIn() {
@@ -110,20 +181,32 @@ final class WebSessionManager: NSObject, ObservableObject {
 
     func expandMiniPlayer() {
         guard appState?.hasActiveVideo == true else { return }
+        #if os(iOS)
+        appState?.isPlayerControlsVisible = false
+        #endif
         appState?.isViewingPlayer = true
         setMiniPlayerWebMode(false)
         if appState?.selectedTab == .filterSettings {
             appState?.selectedTab = .home
         }
+        #if os(iOS)
+        playerWebView.setNeedsLayout()
+        playerWebView.layoutIfNeeded()
+        playerWebView.evaluateJavaScript("window.dispatchEvent(new Event('resize')); if (window.__tubepadSetControlsVisible) window.__tubepadSetControlsVisible(false);", completionHandler: nil)
+        #endif
     }
 
     func dockMiniPlayer() {
         guard appState?.hasActiveVideo == true else { return }
+        #if os(iOS)
+        appState?.isPlayerControlsVisible = false
+        #endif
         appState?.isViewingPlayer = false
         setMiniPlayerWebMode(true)
     }
 
     func dismissMiniPlayer() {
+        #if os(macOS)
         if pipController.isActive, let appState {
             pipController.exitPiP(
                 webSession: self,
@@ -133,6 +216,17 @@ final class WebSessionManager: NSObject, ObservableObject {
             )
         }
         autoEnteredPiPOnMinimize = false
+        #elseif os(iOS)
+        playerWebView.evaluateJavaScript("""
+        (() => {
+            if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+            const v = document.querySelector('video.html5-main-video');
+            if (v && v.webkitPresentationMode === 'picture-in-picture' && typeof v.webkitSetPresentationMode === 'function') {
+                v.webkitSetPresentationMode('inline');
+            }
+        })();
+        """, completionHandler: nil)
+        #endif
         pausePlayer()
         playerWebView.loadHTMLString("", baseURL: nil)
         lastLoadedPlayerURL = nil
@@ -140,6 +234,9 @@ final class WebSessionManager: NSObject, ObservableObject {
         appState?.isViewingPlayer = false
         appState?.isPlaying = false
         appState?.isPiPActive = false
+        #if os(iOS)
+        appState?.isPlayerControlsVisible = false
+        #endif
         appState?.activeVideoTitle = ""
         appState?.activeChannelName = ""
     }
@@ -164,6 +261,7 @@ final class WebSessionManager: NSObject, ObservableObject {
 
     func syncPlayerPresentationModes() {
         guard let appState else { return }
+        #if os(macOS)
         if appState.isPiPActive {
             setMiniPlayerWebMode(false)
             setPiPWebMode(true)
@@ -171,6 +269,12 @@ final class WebSessionManager: NSObject, ObservableObject {
             setPiPWebMode(false)
             setMiniPlayerWebMode(appState.hasActiveVideo && !appState.isViewingPlayer)
         }
+        #elseif os(iOS)
+        // On iPadOS, system PiP runs natively inside AVPictureInPictureController while the inline WebView
+        // remains unhidden; never apply macOS's transparent-chrome `.tubepad-pip-mode` override.
+        setPiPWebMode(false)
+        setMiniPlayerWebMode(!appState.isPiPActive && appState.hasActiveVideo && !appState.isViewingPlayer)
+        #endif
     }
 
     func fetchActiveVideoDimensions(completion: @escaping (Int, Int) -> Void) {
@@ -202,10 +306,342 @@ final class WebSessionManager: NSObject, ObservableObject {
 
     func togglePiP() {
         guard let appState, appState.hasActiveVideo else { return }
+        #if os(macOS)
         autoEnteredPiPOnMinimize = false
         pipController.togglePiP(webSession: self, appState: appState)
+        #elseif os(iOS)
+        Self.configureAudioSession()
+        preservePlayerPlayback(durationMs: 4500)
+        playerWebView.evaluateJavaScript(
+            "Boolean(window.__tubepadToggleSystemPiP && window.__tubepadToggleSystemPiP());",
+            completionHandler: nil
+        )
+        #endif
     }
 
+    #if os(iOS)
+    private func attachIOSLifecycleObservers() {
+        guard appLifecycleObservers.isEmpty else { return }
+        let nc = NotificationCenter.default
+
+        appLifecycleObservers.append(
+            nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.handleIOSAppMinimizing()
+                }
+            }
+        )
+
+        appLifecycleObservers.append(
+            nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.keepBackgroundPlaybackAliveOnDidEnterBackground()
+                }
+            }
+        )
+
+        appLifecycleObservers.append(
+            nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.handleIOSAppBecomingActive()
+                }
+            }
+        )
+    }
+
+    private func beginTemporaryBackgroundTask() {
+        endTemporaryBackgroundTask()
+        let app = UIApplication.shared
+        backgroundTaskID = app.beginBackgroundTask(withName: "TubePadPlaybackTransition") { [weak self] in
+            Task { @MainActor in
+                self?.endTemporaryBackgroundTask()
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            self?.endTemporaryBackgroundTask()
+        }
+    }
+
+    private func endTemporaryBackgroundTask() {
+        guard backgroundTaskID != .invalid else { return }
+        let taskID = backgroundTaskID
+        backgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(taskID)
+    }
+
+    private func handleIOSAppMinimizing() {
+        guard let appState, appState.hasActiveVideo else { return }
+        guard !isIOSBackgroundTransitionActive else { return }
+        isIOSBackgroundTransitionActive = true
+
+        beginTemporaryBackgroundTask()
+        Self.configureAudioSession()
+        playerWebView.setAllMediaPlaybackSuspended(false, completionHandler: nil)
+
+        if appState.isPlaying {
+            preservePlayerPlayback(durationMs: 10000)
+            enterIPadSystemPiPIfNeeded()
+        } else {
+            playerWebView.evaluateJavaScript(
+                "Boolean((() => { const v = document.querySelector('video.html5-main-video'); return v && !v.paused && !v.ended; })())"
+            ) { [weak self] result, _ in
+                guard let self, (result as? Bool) == true else { return }
+                self.appState?.isPlaying = true
+                self.preservePlayerPlayback(durationMs: 10000)
+                self.enterIPadSystemPiPIfNeeded()
+            }
+        }
+    }
+
+    private func keepBackgroundPlaybackAliveOnDidEnterBackground() {
+        guard let appState, appState.hasActiveVideo else { return }
+        beginTemporaryBackgroundTask()
+        Self.configureAudioSession()
+        playerWebView.setAllMediaPlaybackSuspended(false, completionHandler: nil)
+
+        if !isIOSBackgroundTransitionActive {
+            handleIOSAppMinimizing()
+            return
+        }
+
+        if appState.isPlaying {
+            preservePlayerPlayback(durationMs: 10000)
+            playerWebView.evaluateJavaScript("""
+            (() => {
+                const v = document.querySelector('video.html5-main-video');
+                if (v && v.paused && !v.ended && !window.__tubepadUserPaused) {
+                    v.play().catch(() => {});
+                }
+            })();
+            """, completionHandler: nil)
+            if !appState.isPiPActive {
+                triggerNativeWebKitPiPFallbackIfNeeded()
+            }
+        }
+    }
+
+    private func handleIOSAppBecomingActive() {
+        isIOSBackgroundTransitionActive = false
+        endTemporaryBackgroundTask()
+        guard let appState, appState.hasActiveVideo else { return }
+        Self.configureAudioSession()
+        playerWebView.setAllMediaPlaybackSuspended(false, completionHandler: nil)
+        if appState.isPlaying {
+            preservePlayerPlayback(durationMs: 3500)
+        }
+        if autoEnteredSystemPiPOnMinimize {
+            autoEnteredSystemPiPOnMinimize = false
+            exitIPadSystemPiPIfNeeded()
+        }
+        playerWebView.setNeedsLayout()
+        playerWebView.layoutIfNeeded()
+    }
+
+    private func enterIPadSystemPiPIfNeeded() {
+        playerWebView.evaluateJavaScript("""
+        (() => {
+            const v = document.querySelector('video.html5-main-video');
+            if (!v) return false;
+            try {
+                v.playsInline = true;
+                v.setAttribute('playsinline', '');
+                v.setAttribute('webkit-playsinline', '');
+                v.disablePictureInPicture = false;
+                v.removeAttribute('disablepictureinpicture');
+                v.removeAttribute('controlsList');
+                v.setAttribute('autopictureinpicture', '');
+                if ('autoPictureInPicture' in v) v.autoPictureInPicture = true;
+                if (typeof window.__tubepadPreservePlayback === 'function') {
+                    window.__tubepadPreservePlayback(10000);
+                }
+                if (v.paused && !v.ended && !window.__tubepadUserPaused) {
+                    v.play().catch(() => {});
+                }
+                if (v.webkitPresentationMode === 'picture-in-picture' || document.pictureInPictureElement) {
+                    return true;
+                }
+                if (typeof v.webkitSupportsPresentationMode === 'function' &&
+                    v.webkitSupportsPresentationMode('picture-in-picture')) {
+                    v.webkitSetPresentationMode('picture-in-picture');
+                    return true;
+                }
+                if (!document.pictureInPictureElement && typeof v.requestPictureInPicture === 'function') {
+                    v.requestPictureInPicture().catch(() => {});
+                    return true;
+                }
+            } catch (_) {}
+            return false;
+        })();
+        """) { [weak self] result, _ in
+            guard let self else { return }
+            if (result as? Bool) == true {
+                self.autoEnteredSystemPiPOnMinimize = true
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
+                self?.triggerNativeWebKitPiPFallbackIfNeeded()
+            }
+        }
+    }
+
+    private func triggerNativeWebKitPiPFallbackIfNeeded() {
+        guard let appState, appState.hasActiveVideo, appState.isPlaying else { return }
+        if appState.isPiPActive {
+            autoEnteredSystemPiPOnMinimize = true
+            return
+        }
+
+        let isShowingSel = NSSelectorFromString("_isShowingVideoPictureInPicture")
+        let canToggleSel = NSSelectorFromString("_canTogglePictureInPicture")
+        let toggleSel = NSSelectorFromString("_togglePictureInPicture")
+
+        var isShowing = false
+        if let m = class_getInstanceMethod(type(of: playerWebView), isShowingSel) {
+            typealias GetterFn = @convention(c) (AnyObject, Selector) -> Bool
+            let fn = unsafeBitCast(method_getImplementation(m), to: GetterFn.self)
+            isShowing = fn(playerWebView, isShowingSel)
+        }
+        if isShowing {
+            autoEnteredSystemPiPOnMinimize = true
+            return
+        }
+
+        if let canM = class_getInstanceMethod(type(of: playerWebView), canToggleSel),
+           let toggleM = class_getInstanceMethod(type(of: playerWebView), toggleSel) {
+            typealias CanFn = @convention(c) (AnyObject, Selector) -> Bool
+            typealias ToggleFn = @convention(c) (AnyObject, Selector) -> Void
+            let canFn = unsafeBitCast(method_getImplementation(canM), to: CanFn.self)
+            if canFn(playerWebView, canToggleSel) {
+                let toggleFn = unsafeBitCast(method_getImplementation(toggleM), to: ToggleFn.self)
+                toggleFn(playerWebView, toggleSel)
+                autoEnteredSystemPiPOnMinimize = true
+            }
+        }
+        playerWebView.setAllMediaPlaybackSuspended(false, completionHandler: nil)
+    }
+
+    private func exitIPadSystemPiPIfNeeded() {
+        playerWebView.evaluateJavaScript("""
+        (() => {
+            const v = document.querySelector('video.html5-main-video');
+            if (v && v.webkitPresentationMode === 'picture-in-picture' && typeof v.webkitSetPresentationMode === 'function') {
+                v.webkitSetPresentationMode('inline');
+            }
+            if (document.pictureInPictureElement) {
+                document.exitPictureInPicture().catch(() => {});
+            }
+        })();
+        """, completionHandler: nil)
+    }
+
+    func handleScenePhaseChange(_ phase: ScenePhase) {
+        switch phase {
+        case .inactive:
+            handleIOSAppMinimizing()
+        case .background:
+            keepBackgroundPlaybackAliveOnDidEnterBackground()
+        case .active:
+            handleIOSAppBecomingActive()
+        @unknown default:
+            break
+        }
+    }
+
+    func closeOAuthPopup() {
+        appState?.oauthPopupWebView = nil
+    }
+
+    private var watchWellnessTimer: Timer?
+
+    private func startWatchWellnessTimer() {
+        watchWellnessTimer?.invalidate()
+        watchWellnessTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let appState = self.appState else { return }
+                guard appState.hasActiveVideo && appState.isPlaying else { return }
+                appState.sessionWatchSeconds += 1
+                let limitSeconds = Double(appState.dailyWatchReminderMinutes) * 60
+                if limitSeconds > 0 && Int(appState.sessionWatchSeconds) == Int(limitSeconds) {
+                    appState.showBreakReminder = true
+                    self.pausePlayer()
+                }
+            }
+        }
+    }
+
+    func setPlaybackSpeed(_ rate: Double) {
+        appState?.playbackSpeed = rate
+        appState?.triggerHaptic(.light)
+        playerWebView.evaluateJavaScript("""
+        (() => {
+            const p = document.getElementById('movie_player');
+            const v = document.querySelector('video.html5-main-video');
+            if (p && typeof p.setPlaybackRate === 'function') p.setPlaybackRate(\(rate));
+            if (v) v.playbackRate = \(rate);
+        })();
+        """, completionHandler: nil)
+    }
+
+    func toggleCaptions() {
+        appState?.triggerHaptic(.light)
+        playerWebView.evaluateJavaScript("""
+        (() => {
+            const btn = document.querySelector('.ytp-subtitles-button, button[aria-label*="Captions"], button[aria-label*="Subtitles"]');
+            if (btn) btn.click();
+            return btn ? btn.getAttribute('aria-pressed') === 'true' : false;
+        })();
+        """) { [weak self] res, _ in
+            if let on = res as? Bool {
+                self?.appState?.captionsEnabled = on
+            } else {
+                self?.appState?.captionsEnabled.toggle()
+            }
+        }
+    }
+
+    func toggleStatsForNerds() {
+        appState?.statsForNerdsEnabled.toggle()
+        appState?.triggerHaptic(.light)
+        playerWebView.evaluateJavaScript("""
+        (() => {
+            const p = document.getElementById('movie_player');
+            if (p && typeof p.showVideoInfo === 'function' && typeof p.isVideoInfoVisible === 'function') {
+                if (p.isVideoInfoVisible()) p.hideVideoInfo(); else p.showVideoInfo();
+            } else if (p && typeof p.showVideoInfo === 'function') {
+                p.showVideoInfo();
+            }
+        })();
+        """, completionHandler: nil)
+    }
+
+    func toggleRestrictedMode(_ enabled: Bool) {
+        appState?.restrictedModeEnabled = enabled
+        let prefValue = enabled ? "f2=8000000" : ""
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        if let cookie = HTTPCookie(properties: [
+            .domain: ".youtube.com",
+            .path: "/",
+            .name: "PREF",
+            .value: prefValue,
+            .secure: "TRUE"
+        ]) {
+            store.setCookie(cookie) { [weak self] in
+                Task { @MainActor in
+                    self?.browseWebView.reload()
+                }
+            }
+        }
+    }
+
+    func toggleIncognito(_ enabled: Bool) {
+        appState?.isIncognito = enabled
+        appState?.triggerHaptic(.medium)
+        if enabled {
+            appState?.dismissSuggestions()
+        }
+    }
+    #endif
+
+    #if os(macOS)
     func attachWindowLifecycleObservers(for window: NSWindow) {
         if mainWindow === window, !windowObservers.isEmpty {
             return
@@ -295,6 +731,7 @@ final class WebSessionManager: NSObject, ObservableObject {
             })
         }
     }
+    #endif
 
     func toggleFullscreen() {
         let target = activeMediaWebView
@@ -402,6 +839,9 @@ final class WebSessionManager: NSObject, ObservableObject {
     }
 
     private func recordVideoInHistory(_ url: URL) {
+        #if os(iOS)
+        if appState?.isIncognito == true { return }
+        #endif
         let newID = YouTubeURLRouter.extractVideoID(from: url)
         if videoHistoryIndex >= 0 && videoHistoryIndex < videoHistory.count {
             let current = videoHistory[videoHistoryIndex]
@@ -512,6 +952,10 @@ final class WebSessionManager: NSObject, ObservableObject {
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.defaultWebpagePreferences.preferredContentMode = .desktop
+        #if os(iOS)
+        config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = true
+        #endif
         return config
     }
 
@@ -520,13 +964,28 @@ final class WebSessionManager: NSObject, ObservableObject {
         role: String,
         handler: WebSessionManager
     ) {
-        let darkGrayBg = NSColor(calibratedRed: 18 / 255, green: 18 / 255, blue: 20 / 255, alpha: 1)
         webView.customUserAgent = TubePadCoreInfo.iPadSafariUserAgent
+        #if os(macOS)
+        let darkGrayBg = NSColor(calibratedRed: 18 / 255, green: 18 / 255, blue: 20 / 255, alpha: 1)
         webView.underPageBackgroundColor = darkGrayBg
         webView.wantsLayer = true
         webView.layer?.backgroundColor = darkGrayBg.cgColor
-        webView.allowsBackForwardNavigationGestures = true
         webView.allowsMagnification = true
+        webView.allowsBackForwardNavigationGestures = true
+        #elseif os(iOS)
+        let darkGrayBg = UIColor(red: 18 / 255, green: 18 / 255, blue: 20 / 255, alpha: 1)
+        webView.isOpaque = true
+        webView.backgroundColor = darkGrayBg
+        webView.scrollView.backgroundColor = darkGrayBg
+        webView.underPageBackgroundColor = darkGrayBg
+        webView.scrollView.isScrollEnabled = true
+        webView.scrollView.bounces = true
+        webView.scrollView.alwaysBounceVertical = true
+        webView.scrollView.delaysContentTouches = false
+        webView.scrollView.canCancelContentTouches = true
+        webView.scrollView.keyboardDismissMode = .onDrag
+        webView.allowsBackForwardNavigationGestures = false
+        #endif
         webView.navigationDelegate = handler
         webView.uiDelegate = handler
 
@@ -538,8 +997,369 @@ final class WebSessionManager: NSObject, ObservableObject {
             forMainFrameOnly: false,
             in: .page
         )
-        controller.addUserScript(roleScript)
+        if let filterManager = handler.filterManager {
+            filterManager.registerAdditionalUserScript(roleScript, for: webView)
+            #if os(iOS)
+            if let scrollScript = makeIPadOSScrollFixUserScript() {
+                filterManager.registerAdditionalUserScript(scrollScript, for: webView)
+            }
+            #endif
+        } else {
+            controller.addUserScript(roleScript)
+            #if os(iOS)
+            if let scrollScript = makeIPadOSScrollFixUserScript() {
+                controller.addUserScript(scrollScript)
+            }
+            #endif
+        }
     }
+
+    #if os(iOS)
+    private static func makeIPadOSScrollFixUserScript() -> WKUserScript? {
+        let js = """
+        (() => {
+            if (window.__tubepadIPadScrollFixInstalled) return;
+            window.__tubepadIPadScrollFixInstalled = true;
+
+            const css = `
+                html:not(.tubepad-miniplayer-mode):not(.tubepad-pip-mode) {
+                    overflow-x: clip !important;
+                    overflow-y: visible !important;
+                    height: auto !important;
+                    min-height: 100% !important;
+                    -webkit-overflow-scrolling: touch !important;
+                    touch-action: pan-y pinch-zoom !important;
+                }
+                html:not(.tubepad-miniplayer-mode):not(.tubepad-pip-mode) body,
+                html:not(.tubepad-miniplayer-mode):not(.tubepad-pip-mode) ytm-app,
+                html:not(.tubepad-miniplayer-mode):not(.tubepad-pip-mode) ytd-app,
+                html:not(.tubepad-miniplayer-mode):not(.tubepad-pip-mode) .page-container,
+                html:not(.tubepad-miniplayer-mode):not(.tubepad-pip-mode) ytm-browse,
+                html:not(.tubepad-miniplayer-mode):not(.tubepad-pip-mode) ytm-search,
+                html:not(.tubepad-miniplayer-mode):not(.tubepad-pip-mode) ytm-section-list-renderer,
+                html:not(.tubepad-miniplayer-mode):not(.tubepad-pip-mode) ytm-watch {
+                    overflow-x: clip !important;
+                    overflow-y: visible !important;
+                    height: auto !important;
+                    min-height: 0 !important;
+                    max-height: none !important;
+                    position: static !important;
+                    touch-action: pan-y pinch-zoom !important;
+                }
+                html:not(.tubepad-miniplayer-mode):not(.tubepad-pip-mode) .related-items-container {
+                    overflow-y: auto !important;
+                    -webkit-overflow-scrolling: touch !important;
+                    touch-action: pan-y pinch-zoom !important;
+                }
+                /* iPadOS Official Watch Screen Layout (flush 16:9 left video + pure black + rounded comments card + right up-next rail) */
+                html.tubepad-player-mode,
+                html.tubepad-player-mode body,
+                html.tubepad-player-mode ytm-app,
+                html.tubepad-player-mode ytd-app,
+                html.tubepad-player-mode .page-container,
+                html.tubepad-player-mode ytm-watch {
+                    background: #000000 !important;
+                }
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) ytm-watch .player-container,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) ytm-watch #player-container-id,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) #player-container-id {
+                    display: block !important;
+                    visibility: visible !important;
+                    opacity: 1 !important;
+                    padding: 0 !important;
+                    margin: 0 !important;
+                    background: #000000 !important;
+                }
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) #movie_player,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) .html5-video-player,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) .html5-video-container,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) video.html5-main-video {
+                    display: block !important;
+                    visibility: visible !important;
+                    opacity: 1 !important;
+                    border-radius: 0 !important;
+                    border: none !important;
+                    box-shadow: none !important;
+                    background: #000000 !important;
+                }
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) ytm-slim-video-metadata-section-renderer,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) ytd-watch-metadata {
+                    border: none !important;
+                    border-radius: 0 !important;
+                    background: transparent !important;
+                    padding: 12px 16px 8px 16px !important;
+                    margin: 0 !important;
+                }
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) ytm-comments-entry-point-header-renderer,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) ytm-comment-section-renderer,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) ytd-comments#comments {
+                    border: none !important;
+                    border-radius: 14px !important;
+                    background: rgba(255, 255, 255, 0.08) !important;
+                    margin: 6px 16px 14px 16px !important;
+                    padding: 10px 14px !important;
+                }
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) ytm-single-column-watch-next-results-renderer > ytm-item-section-renderer {
+                    border: none !important;
+                    border-radius: 0 !important;
+                    background: transparent !important;
+                    margin: 0 !important;
+                    padding: 0 !important;
+                }
+                @media (min-width: 820px) {
+                    html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) ytm-watch,
+                    html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) ytm-watch .player-container,
+                    html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) ytm-watch .player-container.sticky-player,
+                    html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) ytm-watch #player-container-id {
+                        width: calc(100vw - clamp(300px, 31.5vw, 390px)) !important;
+                        max-width: calc(100vw - clamp(300px, 31.5vw, 390px)) !important;
+                        left: 0 !important;
+                        right: auto !important;
+                        top: 0 !important;
+                    }
+                    html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) .related-items-container {
+                        position: fixed !important;
+                        top: 0 !important;
+                        right: 0 !important;
+                        bottom: 0 !important;
+                        left: auto !important;
+                        width: clamp(300px, 31.5vw, 390px) !important;
+                        margin: 0 !important;
+                        padding: 8px 14px 28px 14px !important;
+                        border: none !important;
+                        border-radius: 0 !important;
+                        background: #000000 !important;
+                        overflow-y: auto !important;
+                        -webkit-overflow-scrolling: touch !important;
+                        z-index: 20 !important;
+                    }
+                }
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) .related-items-container,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) #related,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) ytd-watch-next-secondary-results-renderer {
+                    border: none !important;
+                    border-radius: 0 !important;
+                    background: #000000 !important;
+                }
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) .related-items-container ytm-media-item {
+                    display: flex !important;
+                    flex-direction: column !important;
+                    margin-bottom: 18px !important;
+                    gap: 8px !important;
+                }
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) .related-items-container ytm-media-item .media-item-thumbnail-container,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) .related-items-container yt-thumbnail-view-model,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) .related-items-container ytm-thumbnail-cover {
+                    width: 100% !important;
+                    aspect-ratio: 16 / 9 !important;
+                    border-radius: 12px !important;
+                    overflow: hidden !important;
+                }
+                /* Hide all player overlay icons unless explicitly toggled by tapping the video */
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode) .ytp-chrome-top {
+                    display: none !important;
+                    opacity: 0 !important;
+                    pointer-events: none !important;
+                }
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode):not(.tubepad-controls-visible) #movie_player .ytp-chrome-bottom,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode):not(.tubepad-controls-visible) #movie_player .ytp-gradient-top,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode):not(.tubepad-controls-visible) #movie_player .ytp-gradient-bottom,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode):not(.tubepad-controls-visible) #movie_player .ytp-pause-overlay,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode):not(.tubepad-controls-visible) #movie_player .ytp-cued-thumbnail-overlay,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode):not(.tubepad-controls-visible) .player-controls-content,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode):not(.tubepad-controls-visible) ytm-custom-control,
+                html.tubepad-player-mode:not(.tubepad-pip-mode):not(.tubepad-miniplayer-mode):not(.tubepad-controls-visible) .ytm-player-controls-background {
+                    opacity: 0 !important;
+                    pointer-events: none !important;
+                }
+            `;
+
+            window.__tubepadControlsVisible = false;
+            if (!window.__tubepadBgVisPatched) {
+                window.__tubepadBgVisPatched = true;
+                const shouldKeepVisible = () => {
+                    if (window.__tubepadRole !== 'player' || window.__tubepadUserPaused) return false;
+                    const v = document.querySelector('video.html5-main-video');
+                    return Boolean(
+                        (v && !v.paused && !v.ended) ||
+                        Date.now() < (window.__tubepadKeepPlayingUntil || 0) ||
+                        document.pictureInPictureElement ||
+                        (v && v.webkitPresentationMode === 'picture-in-picture')
+                    );
+                };
+                try {
+                    const hiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden') ||
+                                       Object.getOwnPropertyDescriptor(document, 'hidden');
+                    Object.defineProperty(document, 'hidden', {
+                        configurable: true,
+                        get: () => shouldKeepVisible() ? false : Boolean(hiddenDesc && hiddenDesc.get ? hiddenDesc.get.call(document) : false)
+                    });
+                    const visDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState') ||
+                                    Object.getOwnPropertyDescriptor(document, 'visibilityState');
+                    Object.defineProperty(document, 'visibilityState', {
+                        configurable: true,
+                        get: () => shouldKeepVisible() ? 'visible' : (visDesc && visDesc.get ? visDesc.get.call(document) : 'visible')
+                    });
+                } catch (_) {}
+
+                ['visibilitychange', 'webkitvisibilitychange', 'pagehide'].forEach((evName) => {
+                    document.addEventListener(evName, (evt) => {
+                        if (shouldKeepVisible()) {
+                            evt.stopImmediatePropagation();
+                            if (typeof window.__tubepadPreservePlayback === 'function') {
+                                window.__tubepadPreservePlayback(8000);
+                            }
+                        }
+                    }, true);
+                });
+            }
+            window.__tubepadSetControlsVisible = (visible) => {
+                window.__tubepadControlsVisible = Boolean(visible);
+                const root = document.documentElement;
+                if (root) {
+                    root.classList.toggle('tubepad-controls-visible', window.__tubepadControlsVisible);
+                }
+                const mp = document.getElementById('movie_player');
+                if (mp) {
+                    if (window.__tubepadControlsVisible) {
+                        mp.classList.remove('ytp-autohide');
+                    } else {
+                        mp.classList.add('ytp-autohide');
+                    }
+                }
+                try {
+                    window.webkit?.messageHandlers?.tubePadBridge?.postMessage({
+                        type: 'playerControlsVisibility',
+                        visible: window.__tubepadControlsVisible
+                    });
+                } catch (_) {}
+            };
+
+            let lastObservedHref = location.href;
+            let touchStartX = 0;
+            let touchStartY = 0;
+            let lastTouchToggleAt = 0;
+
+            const isInteractivePlayerChild = (target) => {
+                if (!target || typeof target.closest !== 'function') return false;
+                return Boolean(target.closest(
+                    '.ytp-chrome-bottom, .ytp-progress-bar, .ytp-settings-menu, .ytp-popup, button, a, input, [role="slider"], ytm-slim-video-metadata-section-renderer, .related-items-container'
+                ));
+            };
+
+            const isInsideVideoPlayer = (target) => {
+                if (!target || typeof target.closest !== 'function') return false;
+                return Boolean(target.closest('#movie_player, #player-container-id, .player-container, .html5-video-player'));
+            };
+
+            const handlePlayerTap = (target) => {
+                if (window.__tubepadRole !== 'player') return;
+                const root = document.documentElement;
+                if (!root || root.classList.contains('tubepad-miniplayer-mode') || root.classList.contains('tubepad-pip-mode')) return;
+                if (!isInsideVideoPlayer(target) || isInteractivePlayerChild(target)) return;
+                window.__tubepadSetControlsVisible(!window.__tubepadControlsVisible);
+            };
+
+            document.addEventListener('touchstart', (e) => {
+                if (e.touches && e.touches.length === 1) {
+                    touchStartX = e.touches[0].clientX;
+                    touchStartY = e.touches[0].clientY;
+                }
+            }, { passive: true, capture: true });
+
+            document.addEventListener('touchend', (e) => {
+                if (!e.changedTouches || e.changedTouches.length !== 1) return;
+                const dx = Math.abs(e.changedTouches[0].clientX - touchStartX);
+                const dy = Math.abs(e.changedTouches[0].clientY - touchStartY);
+                if (dx < 12 && dy < 12 && isInsideVideoPlayer(e.target) && !isInteractivePlayerChild(e.target)) {
+                    lastTouchToggleAt = Date.now();
+                    handlePlayerTap(e.target);
+                }
+            }, { passive: true, capture: true });
+
+            document.addEventListener('click', (e) => {
+                if (Date.now() - lastTouchToggleAt < 450) return;
+                handlePlayerTap(e.target);
+            }, { passive: true, capture: true });
+
+            const enforce = () => {
+                if (location.href !== lastObservedHref) {
+                    lastObservedHref = location.href;
+                    if (window.__tubepadRole === 'player') {
+                        window.__tubepadSetControlsVisible(false);
+                    }
+                }
+                const v = document.querySelector('video.html5-main-video');
+                if (v) {
+                    if (!v.playsInline) v.playsInline = true;
+                    if (!v.hasAttribute('playsinline')) v.setAttribute('playsinline', '');
+                    if (!v.hasAttribute('webkit-playsinline')) v.setAttribute('webkit-playsinline', '');
+                    if (v.disablePictureInPicture) v.disablePictureInPicture = false;
+                    if (v.hasAttribute('disablepictureinpicture')) v.removeAttribute('disablepictureinpicture');
+                    if (v.hasAttribute('controlslist')) v.removeAttribute('controlslist');
+                    if (!v.hasAttribute('autopictureinpicture')) v.setAttribute('autopictureinpicture', '');
+                    if ('autoPictureInPicture' in v && !v.autoPictureInPicture) {
+                        try { v.autoPictureInPicture = true; } catch (_) {}
+                    }
+                    // Ensure first-time loaded video renders composited frames even when audio starts early
+                    if (window.__tubepadRole === 'player' && v.readyState >= 2 && v.videoWidth === 0) {
+                        window.dispatchEvent(new Event('resize'));
+                    }
+                }
+                const root = document.documentElement;
+                if (!root) return;
+                if (window.__tubepadRole === 'player') {
+                    root.classList.remove('tubepad-browse-mode');
+                    root.classList.add('tubepad-player-mode');
+                    root.classList.toggle('tubepad-controls-visible', Boolean(window.__tubepadControlsVisible));
+                    const mp = document.getElementById('movie_player');
+                    if (mp && !window.__tubepadControlsVisible) {
+                        mp.classList.add('ytp-autohide');
+                    }
+                } else {
+                    root.classList.remove('tubepad-player-mode');
+                    root.classList.remove('tubepad-controls-visible');
+                }
+                if (!document.getElementById('tubepad-ipados-scroll-fix')) {
+                    const style = document.createElement('style');
+                    style.id = 'tubepad-ipados-scroll-fix';
+                    style.textContent = css;
+                    (document.head || root).appendChild(style);
+                }
+                if (!root.classList.contains('tubepad-miniplayer-mode') && !root.classList.contains('tubepad-pip-mode')) {
+                    if (root.style.overflow === 'hidden' || root.style.overflowY === 'hidden') {
+                        root.style.overflow = '';
+                        root.style.overflowY = 'visible';
+                    }
+                    if (document.body) {
+                        if (document.body.style.overflow === 'hidden' || document.body.style.overflowY === 'hidden') {
+                            document.body.style.overflow = '';
+                            document.body.style.overflowY = 'visible';
+                        }
+                        if (document.body.style.position === 'fixed') {
+                            document.body.style.position = 'static';
+                        }
+                    }
+                }
+            };
+
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', enforce, { once: true });
+            } else {
+                enforce();
+            }
+            window.addEventListener('load', enforce);
+            setInterval(enforce, 900);
+        })();
+        """
+        return WKUserScript(
+            source: js,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: false,
+            in: .page
+        )
+    }
+    #endif
 }
 
 // MARK: - WKNavigationDelegate
@@ -587,6 +1407,19 @@ extension WebSessionManager: WKNavigationDelegate {
         }
     }
 
+    #if os(iOS)
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        let role = (webView === browseWebView) ? "browse" : "player"
+        webView.evaluateJavaScript("window.__tubepadRole = '\(role)';", completionHandler: nil)
+        filterManager?.pushLiveDOMUpdate(to: webView)
+        if webView === browseWebView {
+            appState?.isBrowseReady = true
+        } else if webView === playerWebView {
+            appState?.isPlayerReady = true
+        }
+    }
+    #endif
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let role = (webView === browseWebView) ? "browse" : "player"
         webView.evaluateJavaScript("window.__tubepadRole = '\(role)';", completionHandler: nil)
@@ -607,6 +1440,14 @@ extension WebSessionManager: WKNavigationDelegate {
                 preservePlayerPlayback(durationMs: 3500)
                 playerWebView.evaluateJavaScript("if (window.__tubepadPlayerControl) window.__tubepadPlayerControl('play');", completionHandler: nil)
             }
+            #if os(iOS)
+            playerWebView.setNeedsLayout()
+            playerWebView.layoutIfNeeded()
+            playerWebView.evaluateJavaScript(
+                "window.dispatchEvent(new Event('resize')); if (window.__tubepadSetControlsVisible) window.__tubepadSetControlsVisible(false);",
+                completionHandler: nil
+            )
+            #endif
             syncPlayerPresentationModes()
         }
         syncNavigationAvailability()
@@ -643,6 +1484,7 @@ extension WebSessionManager: WKUIDelegate {
         // Handle Google OAuth / YouTube popups cleanly in-app
         if let url = navigationAction.request.url {
             if url.host?.contains("accounts.google.com") == true || url.host?.contains("accounts.youtube.com") == true {
+                #if os(macOS)
                 let popupWebView = WKWebView(frame: NSRect(x: 0, y: 0, width: 520, height: 680), configuration: configuration)
                 popupWebView.customUserAgent = TubePadCoreInfo.iPadSafariUserAgent
                 popupWebView.navigationDelegate = self
@@ -658,6 +1500,14 @@ extension WebSessionManager: WKUIDelegate {
                 window.makeKeyAndOrderFront(nil)
                 self.popupWindow = window
                 return popupWebView
+                #elseif os(iOS)
+                let popupWebView = WKWebView(frame: .zero, configuration: configuration)
+                popupWebView.customUserAgent = TubePadCoreInfo.iPadSafariUserAgent
+                popupWebView.navigationDelegate = self
+                popupWebView.uiDelegate = self
+                appState?.oauthPopupWebView = popupWebView
+                return popupWebView
+                #endif
             }
             loadBrowseURL(url)
         }
@@ -665,10 +1515,16 @@ extension WebSessionManager: WKUIDelegate {
     }
 
     func webViewDidClose(_ webView: WKWebView) {
+        #if os(macOS)
         if let popupWindow, popupWindow.contentView === webView {
             popupWindow.close()
             self.popupWindow = nil
         }
+        #elseif os(iOS)
+        if appState?.oauthPopupWebView === webView {
+            appState?.oauthPopupWebView = nil
+        }
+        #endif
     }
 }
 
@@ -700,6 +1556,13 @@ extension WebSessionManager: WKScriptMessageHandler {
         case "nextVideo":
             nextVideo()
 
+        #if os(iOS)
+        case "playerControlsVisibility":
+            if message.webView === playerWebView, let visible = payload["visible"] as? Bool {
+                appState?.isPlayerControlsVisible = visible
+            }
+        #endif
+
         case "stateUpdate":
             if let isPlayerMessage = (message.webView === playerWebView) as Bool?, isPlayerMessage {
                 let isPlaying = payload["isPlaying"] as? Bool ?? false
@@ -708,7 +1571,11 @@ extension WebSessionManager: WKScriptMessageHandler {
                 let activeVid = payload["videoID"] as? String ?? ""
                 let elapsed = payload["currentTime"] as? Double ?? 0
                 let duration = payload["duration"] as? Double ?? 0
+                #if os(macOS)
                 let isPiP = (payload["isPiP"] as? Bool ?? false) || pipController.isActive
+                #else
+                let isPiP = payload["isPiP"] as? Bool ?? false
+                #endif
                 let videoWidth = payload["videoWidth"] as? Int ?? 0
                 let videoHeight = payload["videoHeight"] as? Int ?? 0
 
@@ -732,7 +1599,17 @@ extension WebSessionManager: WKScriptMessageHandler {
 
                 if appState?.isPlaying != isPlaying {
                     appState?.isPlaying = isPlaying
+                    #if os(iOS)
+                    if isPlaying {
+                        Self.configureAudioSession()
+                    }
+                    #endif
                 }
+                #if os(iOS)
+                if (isPlaying || videoWidth > 0 || !title.isEmpty) && appState?.isPlayerReady != true {
+                    appState?.isPlayerReady = true
+                }
+                #endif
                 if !title.isEmpty && appState?.activeVideoTitle != title {
                     appState?.activeVideoTitle = title
                 }
@@ -756,9 +1633,11 @@ extension WebSessionManager: WKScriptMessageHandler {
                     if appState?.activeVideoHeight != videoHeight {
                         appState?.activeVideoHeight = videoHeight
                     }
+                    #if os(macOS)
                     if pipController.isActive {
                         pipController.updateVideoDimensions(width: videoWidth, height: videoHeight)
                     }
+                    #endif
                 }
             }
 

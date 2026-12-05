@@ -1,10 +1,21 @@
-import AppKit
 import SwiftUI
 import TubePadCore
 
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import AVFoundation
+import UIKit
+#endif
+
 @main
 struct TubePadApp: App {
+    #if os(macOS)
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    #elseif os(iOS)
+    @UIApplicationDelegateAdaptor(IOSAppDelegate.self) private var iosAppDelegate
+    @Environment(\.scenePhase) private var scenePhase
+    #endif
     @StateObject private var appState: AppState
     @StateObject private var webSession: WebSessionManager
 
@@ -25,15 +36,24 @@ struct TubePadApp: App {
                 webSession: webSession,
                 filterManager: appState.filterManager
             )
+            #if os(macOS)
             .frame(minWidth: 960, minHeight: 640)
+            #else
+            .preferredColorScheme(appState.themePreference.preferredColorScheme)
+            .onChange(of: scenePhase) { _, newPhase in
+                webSession.handleScenePhaseChange(newPhase)
+            }
+            #endif
             .task {
                 await appState.filterManager.bootstrap()
                 webSession.loadInitialHome()
                 keyboardMonitor.start(appState: appState, webSession: webSession)
             }
         }
+        #if os(macOS)
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
+        #endif
         .commands {
             CommandGroup(after: .sidebar) {
                 Button("Find / Search YouTube") {
@@ -84,6 +104,7 @@ struct TubePadApp: App {
     }
 }
 
+#if os(macOS)
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
@@ -106,3 +127,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 }
+#endif
+
+#if os(iOS)
+final class IOSAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        WebSessionManager.configureAudioSession()
+        return true
+    }
+}
+#endif

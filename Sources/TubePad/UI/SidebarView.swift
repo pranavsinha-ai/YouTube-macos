@@ -21,7 +21,7 @@ struct SidebarView: View {
 
     var body: some View {
         ZStack {
-            VisualEffectMaterialView(material: .sidebar, blendingMode: .behindWindow)
+            SidebarBackdropView()
                 .ignoresSafeArea()
 
             List {
@@ -70,7 +70,11 @@ struct SidebarView: View {
                                 Button("Sign In to YouTube") {
                                     webSession.openGoogleSignIn()
                                 }
+                                #if os(macOS)
                                 .buttonStyle(.link)
+                                #else
+                                .buttonStyle(.borderless)
+                                #endif
                                 .font(.caption.weight(.medium))
                             }
                             .padding(.vertical, 4)
@@ -112,6 +116,24 @@ struct SidebarView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                #if os(iOS)
+                Section {
+                    ForEach(YouTubeExploreDestination.allCases) { destination in
+                        SidebarTabButton(
+                            title: destination.rawValue,
+                            systemImage: destination.systemImage,
+                            isSelected: appState.activeExploreDestination == destination && !appState.isViewingPlayer
+                        ) {
+                            appState.openExplore(destination, webSession: webSession)
+                        }
+                    }
+                } header: {
+                    Text("Explore")
+                        .font(.system(.caption, design: .rounded, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                #endif
+
                 Section {
                     Button {
                         appState.selectTab(.filterSettings, webSession: webSession)
@@ -144,6 +166,16 @@ struct SidebarView: View {
                         )
                     }
                     .buttonStyle(.plain)
+
+                    #if os(iOS)
+                    Toggle(isOn: Binding(
+                        get: { appState.isIncognito },
+                        set: { webSession.toggleIncognito($0) }
+                    )) {
+                        Label("Incognito Mode", systemImage: "eyeglasses")
+                            .font(.subheadline)
+                    }
+                    #endif
                 } header: {
                     Text("Brave Shield")
                         .font(.system(.caption, design: .rounded, weight: .semibold))

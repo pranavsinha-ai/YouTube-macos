@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import SwiftUI
 import WebKit
@@ -505,3 +506,4 @@ private struct PiPHoverControlsPill: View {
         .frame(height: 42)
     }
 }
+#endif

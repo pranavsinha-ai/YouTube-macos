@@ -1,5 +1,7 @@
-import AppKit
 import SwiftUI
+
+#if os(macOS)
+import AppKit
 
 /// Non-focus-stealing Liquid Glass dropdown panel anchored below the toolbar search field.
 @MainActor
@@ -205,8 +207,9 @@ final class SearchSuggestionsPanelController {
         return newPanel
     }
 }
+#endif
 
-private struct SearchSuggestionsDropdownView: View {
+struct SearchSuggestionsDropdownView: View {
     @ObservedObject var appState: AppState
     let onSelect: (String) -> Void
 

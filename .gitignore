@@ -8,7 +8,6 @@
 .swiftpm/
 build/
 DerivedData/
-*.xcodeproj
 *.xcworkspace
 *.xcuserstate
 *.moved-aside

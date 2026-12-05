@@ -380,12 +380,12 @@ public enum ScriptletBuilder {
                 }, true);
             };
 
-            // Track intentional user pauses (click on play/pause button or video, or Space/K key)
+            // Track intentional user pauses (explicit pause button immediately; video surface only if click actually pauses it)
             document.addEventListener('click', (e) => {
                 if (window.__tubepadRole !== 'player') return;
                 const t = e.target;
                 if (!t || !t.closest) return;
-                if (t.closest('.ytp-play-button, button[aria-label*="Pause"], button[aria-label*="Play"], video.html5-main-video')) {
+                if (t.closest('.ytp-play-button, button[aria-label*="Pause"], button[aria-label*="Play"]')) {
                     const v = document.querySelector('video.html5-main-video');
                     if (v && !v.paused) {
                         window.__tubepadUserPaused = true;
@@ -393,6 +393,16 @@ public enum ScriptletBuilder {
                     } else {
                         window.__tubepadUserPaused = false;
                     }
+                } else if (t.closest('video.html5-main-video')) {
+                    setTimeout(() => {
+                        const v = document.querySelector('video.html5-main-video');
+                        if (v && v.paused && document.visibilityState === 'visible') {
+                            window.__tubepadUserPaused = true;
+                            window.__tubepadKeepPlayingUntil = 0;
+                        } else if (v && !v.paused) {
+                            window.__tubepadUserPaused = false;
+                        }
+                    }, 60);
                 }
             }, true);
 
@@ -482,6 +492,9 @@ public enum ScriptletBuilder {
                     video.__tpMetaBound = true;
                     video.addEventListener('loadedmetadata', reportStateToNative);
                     video.addEventListener('resize', reportStateToNative);
+                    video.addEventListener('webkitpresentationmodechanged', reportStateToNative);
+                    video.addEventListener('enterpictureinpicture', reportStateToNative);
+                    video.addEventListener('leavepictureinpicture', reportStateToNative);
                 }
 
                 const preservingPlayback = Date.now() < window.__tubepadKeepPlayingUntil && !window.__tubepadUserPaused;
@@ -672,9 +685,8 @@ public enum ScriptletBuilder {
                     const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tubePadBridge;
                     if (bridge) {
                         bridge.postMessage({ type: 'toggleNativePiP' });
-                    } else if (video && typeof video.webkitSupportsPresentationMode === 'function' && video.webkitSupportsPresentationMode('picture-in-picture')) {
-                        const next = video.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
-                        video.webkitSetPresentationMode(next);
+                    } else {
+                        window.__tubepadToggleSystemPiP();
                     }
                 } else if (action === 'toggleFullscreen') {
                     const fsBtn = document.querySelector('.ytp-fullscreen-button');
@@ -682,6 +694,32 @@ public enum ScriptletBuilder {
                     else if (player && player.requestFullscreen) player.requestFullscreen().catch(() => {});
                 }
                 setTimeout(reportStateToNative, 100);
+            };
+
+            window.__tubepadToggleSystemPiP = () => {
+                const video = document.querySelector('video.html5-main-video');
+                if (!video) return false;
+                attachPauseGuard(video);
+                window.__tubepadPreservePlayback(4500);
+                try {
+                    if (typeof video.webkitSupportsPresentationMode === 'function' && video.webkitSupportsPresentationMode('picture-in-picture')) {
+                        const next = video.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
+                        video.webkitSetPresentationMode(next);
+                        setTimeout(reportStateToNative, 120);
+                        return true;
+                    }
+                    if (document.pictureInPictureElement) {
+                        document.exitPictureInPicture().catch(() => {});
+                        setTimeout(reportStateToNative, 120);
+                        return true;
+                    }
+                    if (typeof video.requestPictureInPicture === 'function') {
+                        video.requestPictureInPicture().catch(() => {});
+                        setTimeout(reportStateToNative, 120);
+                        return true;
+                    }
+                } catch (_) {}
+                return false;
             };
 
             const collapseEmptyGridTiles = () => {

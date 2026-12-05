@@ -1,5 +1,7 @@
-import AppKit
 import Foundation
+
+#if os(macOS)
+import AppKit
 
 /// Installs macOS keyboard shortcuts (`Space`, `F`, `P`, `Cmd+F`, `Cmd+[`, `Cmd+]`)
 /// and mini-player double-click expansion while respecting active text inputs.
@@ -106,3 +108,14 @@ final class KeyboardMonitor {
         }
     }
 }
+
+#else
+
+/// Placeholder monitor on iPadOS where hardware keyboard shortcuts are handled by SwiftUI `.commands`
+/// and touch gestures handle Mini-Player interactions.
+@MainActor
+final class KeyboardMonitor {
+    func start(appState: AppState, webSession: WebSessionManager) {}
+    func stop() {}
+}
+#endif

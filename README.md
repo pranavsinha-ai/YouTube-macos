@@ -44,7 +44,7 @@
 ## Building & Running
 
 ### Requirements
-- macOS 14.0+ (Sonoma or Sequoia)
+- macOS 14.0+ (Sonoma or Sequoia) / iPadOS 17.0+
 - Xcode 15.4+ / Swift 5.10+
 
 ### Run Unit & Scriptlet Tests
@@ -52,13 +52,18 @@
 swift test
 ```
 
-### Build Native `TubePad.app` Bundle
+### Build Native macOS `YouTube.app` Bundle
 ```bash
 ./scripts/build-app.sh release
-open build/TubePad.app
+open build/YouTube.app
 ```
 
-*(Or open `Package.swift` directly in Xcode and run the `TubePad` scheme.)*
+### Build Native iPadOS App (`YouTube iPadOS`)
+Open `YouTube.xcodeproj` in Xcode and select the **`YouTube iPadOS`** scheme to run on an iPad or iPadOS Simulator, or build from the terminal:
+```bash
+./scripts/build-ipados.sh simulator Release   # outputs build/iPadOS/YouTube-iPadOS-simulator.app
+./scripts/build-ipados.sh device Release      # outputs build/iPadOS/YouTube-iPadOS-device.app
+```
 
 ---
 

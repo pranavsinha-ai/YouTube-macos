@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import TubePadCore
+import WebKit
 
 /// Top-level iPad-style navigation tabs in TubePad's sidebar.
 public enum SidebarTab: String, CaseIterable, Identifiable {
@@ -150,23 +151,108 @@ final class AppState: ObservableObject {
         SidebarLinkItem(title: "History", pathOrURL: "/feed/history")
     ]
 
+    #if os(iOS)
+    enum IOSThemePreference: String, CaseIterable, Identifiable {
+        case darkGray = "Dark Gray"
+        case oledBlack = "True OLED Black"
+        case system = "System"
+
+        var id: String { rawValue }
+
+        var preferredColorScheme: ColorScheme? {
+            switch self {
+            case .darkGray, .oledBlack: return .dark
+            case .system: return nil
+            }
+        }
+
+        var canvasColor: Color {
+            switch self {
+            case .darkGray: return Color(red: 18 / 255, green: 18 / 255, blue: 20 / 255)
+            case .oledBlack: return .black
+            case .system: return Color(uiColor: .systemBackground)
+            }
+        }
+    }
+
+    @Published var oauthPopupWebView: WKWebView?
+    @Published var isSearchPresented: Bool = false
+    @Published var isBraveShieldSheetPresented: Bool = false
+    @Published var isAccountSheetPresented: Bool = false
+    @Published var isExploreSheetPresented: Bool = false
+    @Published var isShortsBlockedPromptPresented: Bool = false
+    @Published var isVoiceSearchPresented: Bool = false
+    @Published var activeExploreDestination: YouTubeExploreDestination? = nil
+    @Published var searchFilters = YouTubeSearchFilterOptions()
+    @Published var recentSearches: [String] = []
+    @Published var isIncognito: Bool = false
+    @Published var restrictedModeEnabled: Bool = false
+    @Published var themePreference: IOSThemePreference = .darkGray {
+        didSet {
+            UserDefaults.standard.set(themePreference.rawValue, forKey: "dev.tubepad.iosTheme.v1")
+        }
+    }
+    @Published var doubleTapSeekSeconds: Double = 10 {
+        didSet {
+            UserDefaults.standard.set(doubleTapSeekSeconds, forKey: "dev.tubepad.iosSeekSeconds.v1")
+        }
+    }
+    @Published var isPlayerLocked: Bool = false
+    @Published var isPlayerControlsVisible: Bool = false
+    @Published var playbackSpeed: Double = 1.0
+    @Published var ambientModeEnabled: Bool = true
+    @Published var captionsEnabled: Bool = false
+    @Published var statsForNerdsEnabled: Bool = false
+    @Published var dailyWatchReminderMinutes: Int = 0 {
+        didSet {
+            UserDefaults.standard.set(dailyWatchReminderMinutes, forKey: "dev.tubepad.iosBreakMinutes.v1")
+        }
+    }
+    @Published var sessionWatchSeconds: TimeInterval = 0
+    @Published var showBreakReminder: Bool = false
+    private static let recentSearchesKey = "dev.tubepad.iosRecentSearches.v1"
+    #endif
+
     let filterManager: FilterListManager
+    #if os(macOS)
     private var backgroundActivityToken: NSObjectProtocol?
+    #endif
     private var suggestTask: Task<Void, Never>?
     private var suppressNextSuggestionFetch: Bool = false
 
     init(filterManager: FilterListManager? = nil) {
         self.filterManager = filterManager ?? FilterListManager()
+        #if os(iOS)
+        if let savedTheme = UserDefaults.standard.string(forKey: "dev.tubepad.iosTheme.v1"),
+           let parsedTheme = IOSThemePreference(rawValue: savedTheme) {
+            self.themePreference = parsedTheme
+        }
+        let savedSeek = UserDefaults.standard.double(forKey: "dev.tubepad.iosSeekSeconds.v1")
+        if savedSeek >= 5 {
+            self.doubleTapSeekSeconds = savedSeek
+        }
+        self.dailyWatchReminderMinutes = UserDefaults.standard.integer(forKey: "dev.tubepad.iosBreakMinutes.v1")
+        if let savedHistory = UserDefaults.standard.stringArray(forKey: Self.recentSearchesKey) {
+            self.recentSearches = savedHistory
+        }
+        #endif
     }
 
     func selectTab(_ tab: SidebarTab, webSession: WebSessionManager) {
         if tab == .shorts && filterManager.preferences.blockShorts {
+            #if os(macOS)
             selectedTab = .home
             isViewingPlayer = false
             webSession.loadBrowseURL(SidebarTab.home.destinationURL!)
+            #elseif os(iOS)
+            isShortsBlockedPromptPresented = true
+            #endif
             return
         }
 
+        #if os(iOS)
+        activeExploreDestination = nil
+        #endif
         selectedTab = tab
         if tab == .filterSettings {
             // Dock active video to mini-player when entering Filter Settings
@@ -206,7 +292,14 @@ final class AppState: ObservableObject {
 
     func submitSearch(webSession: WebSessionManager) {
         dismissSuggestions()
+        #if os(iOS)
+        addRecentSearch(searchQuery)
+        let url = YouTubeURLRouter.searchURL(for: searchQuery, filters: searchFilters)
+        isSearchPresented = false
+        activeExploreDestination = nil
+        #else
         let url = YouTubeURLRouter.searchURL(for: searchQuery)
+        #endif
         if hasActiveVideo {
             isViewingPlayer = false
         }
@@ -215,6 +308,45 @@ final class AppState: ObservableObject {
         }
         webSession.loadBrowseURL(url)
     }
+
+    #if os(iOS)
+    func openExplore(_ destination: YouTubeExploreDestination, webSession: WebSessionManager) {
+        activeExploreDestination = destination
+        selectedTab = .home
+        if hasActiveVideo {
+            isViewingPlayer = false
+        }
+        webSession.loadBrowseURL(destination.url)
+    }
+
+    func addRecentSearch(_ rawQuery: String) {
+        guard !isIncognito else { return }
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var updated = recentSearches.filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
+        updated.insert(trimmed, at: 0)
+        if updated.count > 20 {
+            updated = Array(updated.prefix(20))
+        }
+        recentSearches = updated
+        UserDefaults.standard.set(updated, forKey: Self.recentSearchesKey)
+    }
+
+    func removeRecentSearch(_ query: String) {
+        recentSearches.removeAll { $0 == query }
+        UserDefaults.standard.set(recentSearches, forKey: Self.recentSearchesKey)
+    }
+
+    func clearRecentSearches() {
+        recentSearches.removeAll()
+        UserDefaults.standard.removeObject(forKey: Self.recentSearchesKey)
+    }
+
+    func triggerHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
+        let generator = UIImpactFeedbackGenerator(style: style)
+        generator.impactOccurred()
+    }
+    #endif
 
     func confirmSearch(webSession: WebSessionManager) {
         if let idx = highlightedSuggestionIndex,
@@ -281,6 +413,7 @@ final class AppState: ObservableObject {
     }
 
     private func updateBackgroundPlaybackAssertion() {
+        #if os(macOS)
         if isPlaying {
             if backgroundActivityToken == nil {
                 backgroundActivityToken = ProcessInfo.processInfo.beginActivity(
@@ -292,5 +425,6 @@ final class AppState: ObservableObject {
             ProcessInfo.processInfo.endActivity(token)
             backgroundActivityToken = nil
         }
+        #endif
     }
 }

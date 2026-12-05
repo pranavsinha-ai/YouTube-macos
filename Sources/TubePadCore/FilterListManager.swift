@@ -22,6 +22,7 @@ public final class FilterListManager: ObservableObject {
 
     private weak var browseWebView: WKWebView?
     private weak var playerWebView: WKWebView?
+    private var additionalUserScripts: [ObjectIdentifier: [WKUserScript]] = [:]
     private var periodicUpdateTask: Task<Void, Never>?
 
     private let userDefaults: UserDefaults
@@ -163,6 +164,15 @@ public final class FilterListManager: ObservableObject {
         pushLiveDOMUpdate(to: playerWebView)
     }
 
+    /// Registers an extra per-WebView user script so Brave Shield scriptlet updates preserve it.
+    public func registerAdditionalUserScript(_ script: WKUserScript, for webView: WKWebView) {
+        let key = ObjectIdentifier(webView)
+        var list = additionalUserScripts[key] ?? []
+        list.append(script)
+        additionalUserScripts[key] = list
+        webView.configuration.userContentController.addUserScript(script)
+    }
+
     public func applyCurrentConfiguration(to webView: WKWebView?) {
         guard let webView else { return }
         let controller = webView.configuration.userContentController
@@ -181,6 +191,9 @@ public final class FilterListManager: ObservableObject {
                 in: .page
             )
             controller.addUserScript(script)
+        }
+        for extra in additionalUserScripts[ObjectIdentifier(webView)] ?? [] {
+            controller.addUserScript(extra)
         }
     }
 

@@ -384,6 +384,34 @@ final class AdblockEngineTests: XCTestCase {
         ) as? Bool
         XCTAssertEqual(topBannerVisible, false, "Expected YouTube banner, web search, and Open App controls to be hidden")
     }
+
+    @MainActor
+    func testSearchFilterSPAndAdditionalUserScriptPreservation() async {
+        let plain = YouTubeURLRouter.searchURL(for: "ios dev")
+        XCTAssertFalse(plain.absoluteString.contains("&sp="))
+
+        let filtered = YouTubeURLRouter.searchURL(
+            for: "ios dev",
+            filters: YouTubeSearchFilterOptions(
+                uploadDate: .thisWeek,
+                resultType: .video,
+                duration: .medium,
+                is4K: true,
+                subtitlesCC: true
+            )
+        )
+        XCTAssertTrue(filtered.absoluteString.contains("search_query=ios%20dev"))
+        XCTAssertTrue(filtered.absoluteString.contains("&sp="))
+        XCTAssertEqual(YouTubeExploreDestination.trending.url.absoluteString, "https://www.youtube.com/feed/trending")
+
+        let wv = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let manager = FilterListManager()
+        let extra = WKUserScript(source: "window.__tpExtra = true;", injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        manager.registerAdditionalUserScript(extra, for: wv)
+        await manager.loadAndCompileLocalLists()
+        manager.applyCurrentConfiguration(to: wv)
+        XCTAssertTrue(wv.configuration.userContentController.userScripts.contains(where: { $0.source.contains("__tpExtra") }))
+    }
 }
 
 @MainActor
